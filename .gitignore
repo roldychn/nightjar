@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local operator state: never commit a real config. It contains a router
+# address, an SSH identity, node names and possibly a chat id.
+config/*.toml
+!config/*.example.toml
+*.local.toml
+.env

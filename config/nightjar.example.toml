@@ -1,0 +1,93 @@
+# nightjar configuration.  Copy to ~/.config/nightjar/config.toml and edit.
+# Every value that identifies a real network lives here, nowhere in the code.
+
+[router]
+host = "192.0.2.1"          # your router's LAN address (TEST-NET-1 here on purpose)
+ssh_user = "root"
+ssh_port = 22
+wan_iface = "eth0"
+lan_ifaces = ["eth1", "eth2"]
+wan_expected_mbps = 1000        # what the WAN port should negotiate at
+lan_expected_mbps = 2500        # what your switches/NICs should negotiate at
+gateway_loss_alert_pct = 33.0
+gateway_latency_alert_ms = 100.0
+
+# The guard on the router is the trust boundary. `services` are restartable via
+# /etc/init.d/<name> start and nothing else; `signals` are what the guard
+# monitors. Every service must also be a signal, or the guard has no way to
+# decide whether it is actually down.
+[guard]
+services = ["dnsmasq"]
+signals = ["wan", "lan", "dns", "internet", "dnsmasq"]
+ram_dir = "/tmp/nightjar"
+disk_dir = ""                   # e.g. "/mnt/mmc2-10/nightjar"; without it the
+                                # guard refuses to act, since a cooldown that
+                                # forgets itself on reboot is no cooldown
+debounce_seconds = 35
+cooldown_seconds = 1800
+
+# The repair model. Default posture is that your network telemetry stays home:
+# a non-loopback endpoint is refused unless allow_remote = true AND https.
+[model]
+endpoint = "http://127.0.0.1:8000/v1"
+model = "qwen3-32b"
+api_key_env = ""                # name of the env var holding the key, if any
+allow_remote = false
+timeout_seconds = 35
+thinking = false
+
+# Truth probes. A 200 is not enough — a captive portal and a rate-limit page
+# both answer 200 — so each site needs a marker in its <title> AND one in its
+# body. Pick pages you actually use, that no CDN interstitial sits in front of.
+[[probe.sites]]
+name = "Example"
+url = "https://example.com/"
+title_marker = "Example Domain"
+body_marker = "Example Domain"
+
+[[probe.sites]]
+name = "Arch wiki"
+url = "https://wiki.archlinux.org/"
+title_marker = "Arch Wiki"
+body_marker = "Arch Linux"
+
+[probe]
+dns_targets = ["www.example.com", "www.qq.com"]
+http_timeout_seconds = 7
+
+# Optional: OpenClash/mihomo egress self-heal. Off by default. The control
+# probe must be a URL that takes a DIFFERENT proxy group from the throughput
+# probe — that difference is what makes "switch the node" a conclusion rather
+# than a guess.
+[egress]
+enabled = false
+controller = "http://127.0.0.1:9090"
+secret_env = "NIGHTJAR_CLASH_SECRET"
+group = ""
+fallback_node = ""
+throughput_url = "https://speed.cloudflare.com/__down?bytes=8000000"
+control_url = "https://www.gstatic.com/generate_204"
+min_mbps = 20.0
+
+# Second-line investigation. This is what decides whether your phone rings.
+[escalation]
+enabled = false
+backend = "openai"              # openai | command | none
+min_pending_seconds = 600       # a job with no receipt this long gets a second opinion
+web_streak = 3                  # a page bad this many rounds gets one too
+budget_seconds = 85
+
+# Reporting. Silent when healthy: `nightjar watch` prints nothing when all is well.
+[notify]
+backend = "none"                # telegram | command | none
+token_env = "TELEGRAM_BOT_TOKEN"
+chat_env = "NIGHTJAR_CHAT_ID"
+env_file = ""                   # optional dotenv, e.g. "~/.config/nightjar/.env"
+max_group = 3                   # at most this many cases per message
+
+[watch]
+state_dir = "~/.local/state/nightjar"
+wifi_iface = ""                 # e.g. "wlp9s0"; empty skips the Wi-Fi probe
+fail_threshold = 2              # consecutive failures before an ALERT
+re_alert_hours = 24             # STILL DOWN cadence while still broken
+retention_days = 14

@@ -1,0 +1,68 @@
+#!/bin/sh
+# nightjar-link-watch — observe only. No interface, configuration or service
+# commands appear in this file, and that is not a style preference: the
+# observer and the actor are separate processes with separate capabilities, so
+# the observer can be left running by an operator who trusts nobody.
+#
+# It samples carrier, negotiated speed and error counters every few seconds and
+# appends a line only when the state actually changes, so a router that is
+# behaving writes a handful of lines per week rather than a log that has to be
+# rotated out of RAM.
+#
+# Two readings per second matter here. A port that renegotiates from 2.5 Gbps
+# to 100 Mbps after someone nudges a cable produces no log entry anywhere and
+# no error counter; sysfs `speed` is the only place that tells the truth, and it
+# has to be sampled continuously to catch it.
+set -u
+umask 077
+
+IFACES=${NIGHTJAR_WATCH_IFACES:-"eth0 eth1 eth2"}
+INTERVAL=${NIGHTJAR_WATCH_INTERVAL:-5}
+LOG_DIR=${NIGHTJAR_WATCH_LOG_DIR:-/root/nightjar}
+LOG_FILE=$LOG_DIR/link-events.tsv
+STATE=${NIGHTJAR_WATCH_STATE:-/tmp/nightjar-link-watch.state}
+MAX_BYTES=${NIGHTJAR_WATCH_MAX_BYTES:-524288}
+
+snapshot() {
+    printf 'META\t%s\t%s\t%s\n' \
+        "$(cat /proc/sys/kernel/random/boot_id)" \
+        "$(cut -d ' ' -f 1 /proc/uptime)" \
+        "$(date -Iseconds)"
+    for nic in $IFACES; do
+        base=/sys/class/net/$nic
+        [ -d "$base" ] || continue
+        carrier=$(cat "$base/carrier" 2>/dev/null) || carrier=0
+        speed=$(cat "$base/speed" 2>/dev/null) || speed=-1
+        rx=$(cat "$base/statistics/rx_errors" 2>/dev/null) || rx=0
+        tx=$(cat "$base/statistics/tx_errors" 2>/dev/null) || tx=0
+        printf 'LINK\t%s\t%s\t%s\t%s\t%s\n' "$nic" "$carrier" "$speed" "$rx" "$tx"
+    done
+}
+
+if [ "${1:-}" = --snapshot ]; then
+    snapshot
+    [ ! -f "$LOG_FILE" ] || tail -n 12 "$LOG_FILE" | sed 's/^/EVENT\t/'
+    exit 0
+fi
+
+mkdir -p "$LOG_DIR"
+previous=""
+boot=$(cat /proc/sys/kernel/random/boot_id)
+while :; do
+    current=$(snapshot)
+    state=$(printf '%s\n' "$current" | awk -F '\t' '$1=="LINK" {print $2,$3,$4}')
+    # Write to a temp name and move: the workstation reads this file with `cat`
+    # and must never observe a truncated snapshot.
+    printf '%s\n' "$current" > "$STATE.new"
+    mv "$STATE.new" "$STATE"
+    if [ "$state" != "$previous" ]; then
+        if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -ge "$MAX_BYTES" ]; then
+            mv -f "$LOG_FILE" "$LOG_FILE.1"
+        fi
+        summary=$(printf '%s' "$state" | tr '\n' ';')
+        printf '%s\t%s\t%s\n' "$(date -Iseconds)" "$boot" "$summary" >> "$LOG_FILE"
+        logger -t nightjar-link-watch "$summary" 2>/dev/null || true
+        previous=$state
+    fi
+    sleep "$INTERVAL"
+done

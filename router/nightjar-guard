@@ -1,0 +1,243 @@
+#!/bin/sh
+# nightjar-guard — the only thing on the router that may act, and the boundary
+# the model is not allowed to cross.
+#
+# Runs as root on OpenWrt/iStoreOS under busybox ash. Deliberately POSIX sh: no
+# bash, no arrays, no python, no dependencies beyond busybox/coreutils, because
+# it has to survive on 8 MB of flash and on a router that is currently
+# misbehaving.
+#
+# Design: the workstation — and therefore the model — is UNTRUSTED INPUT. It may
+# only name a service that its own incident is about. Everything that decides
+# whether that is allowed lives here, on the router:
+#
+#   scan     poll the health checks, debounce, publish incident ids
+#   events   list published incidents                     (id<TAB>signal)
+#   facts    current fault|clear per signal
+#   active   incident ids the guard still considers open
+#   apply    start a service, subject to every gate below
+#
+# The apply gates, in order. Each exists because of a real failure mode:
+#   1. argument shape            -> a hallucinated or injected argument is a
+#                                  usage error, never a shell word
+#   2. idempotency receipt       -> two agents cannot both "fix" one incident
+#   3. incident still active     -> never act on a fault that has healed
+#   4. persistent store present  -> a cooldown that forgets itself on reboot is
+#                                  no cooldown; refuse rather than loop
+#   5. exclusive lock            -> do not fight the router's own watchdog
+#   6. re-check the fault        -> the incident may be minutes old
+#   7. cooldown                  -> never restart the same service twice running
+#
+# Nothing here accepts a command name, a path or a script body from the caller.
+set -eu
+umask 077
+
+# Operator-supplied environment (written by router/install.sh) is read before
+# the defaults below, so it can set any NIGHTJAR_* variable.
+NIGHTJAR_GUARD_ENV=${NIGHTJAR_GUARD_ENV:-/etc/nightjar/env.sh}
+if [ -r "$NIGHTJAR_GUARD_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$NIGHTJAR_GUARD_ENV"
+fi
+
+RAM=${NIGHTJAR_GUARD_RAM:-/tmp/nightjar}
+DISK=${NIGHTJAR_GUARD_DISK:-}
+SIGNALS=${NIGHTJAR_GUARD_SIGNALS:-wan lan dns internet}
+SERVICES=${NIGHTJAR_GUARD_SERVICES:-}
+DEBOUNCE=${NIGHTJAR_GUARD_DEBOUNCE:-35}
+COOLDOWN=${NIGHTJAR_GUARD_COOLDOWN:-1800}
+RETENTION=${NIGHTJAR_GUARD_RETENTION_DAYS:-30}
+CHECKS=${NIGHTJAR_GUARD_CHECKS:-/etc/nightjar/checks.sh}
+INITD=${NIGHTJAR_GUARD_INITD:-/etc/init.d}
+LOCK=${NIGHTJAR_GUARD_LOCK:-/tmp/nightjar-guard.lock}
+ACT_LOCK=${NIGHTJAR_GUARD_ACT_LOCK:-/tmp/nightjar-guard-act.lock}
+
+_missing_service() {
+    "$INITD/$1" enabled >/dev/null 2>&1 && ! pidof "$1" >/dev/null 2>&1
+}
+
+bad_wan() {
+    [ "$(cat /sys/class/net/${NIGHTJAR_WAN_IFACE:-eth0}/carrier 2>/dev/null || echo 0)" != 0 ]
+}
+
+bad_lan() {
+    for nic in ${NIGHTJAR_LAN_IFACES:-eth1 eth2}; do
+        [ "$(cat /sys/class/net/$nic/carrier 2>/dev/null || echo 0)" != 0 ] && return 1
+    done
+    return 0
+}
+
+bad_dns() {
+    for host in ${NIGHTJAR_DNS_TARGETS:-www.baidu.com www.qq.com}; do
+        nslookup -timeout=2 -retry=1 -type=A "$host" 127.0.0.1 >/dev/null 2>&1 && return 1
+    done
+    return 0
+}
+
+bad_internet() {
+    for target in ${NIGHTJAR_PROBE_TARGETS:-223.5.5.5 1.1.1.1}; do
+        ping -c1 -W2 "$target" >/dev/null 2>&1 && return 1
+    done
+    return 0
+}
+
+# Site-specific probes live in a file the operator owns, sourced LAST so that an
+# operator's bad_wan() overrides the built-in one. Editing this script should
+# never be necessary to describe a new network.
+if [ -r "$CHECKS" ]; then
+    # shellcheck disable=SC1090
+    . "$CHECKS"
+fi
+
+# Dispatch. A signal with no known check is healthy, never down: an
+# unimplemented probe must never be able to summon a service restart.
+bad() {
+    if command -v "bad_$1" >/dev/null 2>&1; then
+        "bad_$1"
+        return $?
+    fi
+    case " $SERVICES " in
+        *" $1 "*) _missing_service "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# De-duplicate: a restartable service is usually also a monitored signal.
+LIST=""
+for k in $SIGNALS $SERVICES; do
+    [ -n "$k" ] || continue
+    case " $LIST " in
+        *" $k "*) ;;
+        *) LIST="$LIST $k" ;;
+    esac
+done
+LIST=${LIST# }
+
+mkdir -p "$RAM/events"
+store="$RAM"
+if [ -n "$DISK" ] && grep -q " $DISK " /proc/mounts 2>/dev/null; then
+    store="$DISK"
+    mkdir -p "$store/events"
+fi
+boot=$(cat /proc/sys/kernel/random/boot_id)
+now=$(date +%s)
+
+exec 9>"$LOCK"
+flock 9 || exit 1
+
+scan_one() {
+    k=$1
+    if bad "$k"; then
+        [ -e "$RAM/$k.first" ] || echo "$now" > "$RAM/$k.first"
+        if [ ! -s "$RAM/$k.active" ] && [ $((now - $(cat "$RAM/$k.first"))) -ge "$DEBOUNCE" ]; then
+            echo "$now.$boot.$k" > "$RAM/$k.active"
+        fi
+        if [ -s "$RAM/$k.active" ]; then
+            id=$(cat "$RAM/$k.active")
+            if [ ! -e "$store/events/$id" ]; then
+                printf '%s\t%s\n' "$id" "$k" > "$store/events/$id.tmp"
+                mv "$store/events/$id.tmp" "$store/events/$id"
+            fi
+        fi
+    else
+        rm -f "$RAM/$k.first" "$RAM/$k.active"
+    fi
+}
+
+fact_one() {
+    if bad "$1"; then
+        echo "$1 fault"
+    else
+        echo "$1 clear"
+    fi
+}
+
+case "${1:-}" in
+    scan)
+        for k in $LIST; do scan_one "$k"; done
+        # Events older than the retention window are noise: the network has
+        # either healed or been dealt with by now.
+        find "$store/events" -type f -mtime +"$RETENTION" -exec rm -f {} \; 2>/dev/null || true
+        ;;
+    events)
+        # When no persistent mount exists, store and RAM are the same directory:
+        # list it once, or every incident shows up twice and two agents each
+        # open a case for the same fault.
+        if [ "$store" = "$RAM" ]; then
+            dirs="$RAM/events"
+        else
+            dirs="$RAM/events $store/events"
+        fi
+        for dir in $dirs; do
+            for f in "$dir"/*; do
+                case "$f" in *.tmp|*.done) continue ;; esac
+                [ -f "$f" ] || continue
+                cat "$f"
+            done
+        done
+        ;;
+    facts)
+        for k in $LIST; do fact_one "$k"; done
+        ;;
+    active)
+        for f in "$RAM"/*.active; do
+            [ -f "$f" ] || continue
+            cat "$f"
+        done
+        ;;
+    apply)
+        k=${2:-}
+        id=${3:-}
+        # Gate 1: shape. The service must be restartable by policy, and the id
+        # must be well-formed and belong to this signal.
+        case " $SERVICES " in
+            *" $k "*) ;;
+            *) exit 2 ;;
+        esac
+        case "$id" in '' | *[!0-9a-z.-]*) exit 2 ;; esac
+        case "$id" in *."$k") ;; *) exit 2 ;; esac
+        # Gate 2: one receipt per incident, and that receipt is authoritative.
+        if [ -f "$store/events/$id.done" ]; then
+            cat "$store/events/$id.done"
+            exit 0
+        fi
+        # Gate 3: the guard must still consider this incident open.
+        if [ ! -s "$RAM/$k.active" ] || [ "$(cat "$RAM/$k.active")" != "$id" ]; then
+            echo stale
+            exit 0
+        fi
+        # Gate 4: if a persistent store was configured but is not mounted, a
+        # cooldown is fiction. Refuse rather than restart in a loop.
+        if [ -n "$DISK" ] && [ "$store" = "$RAM" ]; then
+            echo no_persistent_guard
+            exit 0
+        fi
+        # Gate 5: never fight the router's own watchdog over the same service.
+        mkdir -p "$(dirname "$ACT_LOCK")"
+        exec 8>"$ACT_LOCK"
+        flock -n 8 || { echo busy; exit 0; }
+        # Gate 6: re-check now — the incident may be minutes old and already healed.
+        if ! bad "$k"; then
+            echo already_recovered
+            exit 0
+        fi
+        # Gate 7: cooldown, measured from the last *attempt*, not the last success.
+        last=$(cat "$store/$k.last" 2>/dev/null || echo 0)
+        if [ $((now - last)) -lt "$COOLDOWN" ]; then
+            echo cooldown
+            exit 0
+        fi
+        echo "$now" > "$store/$k.last"
+        echo attempted > "$store/events/$id.done"
+        if "$INITD/$k" start >/dev/null 2>&1; then
+            outcome=started
+        else
+            outcome=start_failed
+        fi
+        echo "$outcome" > "$store/events/$id.done"
+        echo "$outcome"
+        ;;
+    *)
+        exit 2
+        ;;
+esac
