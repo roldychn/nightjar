@@ -31,6 +31,8 @@ def root(tmp_path):
     (tmp_path / "ram").mkdir()
     (tmp_path / "init.d").mkdir()
     (tmp_path / "events").mkdir(parents=True)
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "mounts").write_text(f"/dev/test {tmp_path}/disk ext4 rw 0 0\n")
     return tmp_path
 
 
@@ -55,7 +57,8 @@ def env_for(root: Path, **extra) -> dict:
         "PATH": os.environ.get("PATH", "/bin:/usr/bin"),
         "NIGHTJAR_GUARD_ENV": "/dev/null",
         "NIGHTJAR_GUARD_RAM": str(root / "ram"),
-        "NIGHTJAR_GUARD_DISK": "",
+        "NIGHTJAR_GUARD_DISK": str(root / "disk"),
+        "NIGHTJAR_GUARD_MOUNTS": str(root / "mounts"),
         "NIGHTJAR_GUARD_SIGNALS": "wan lan dns internet",
         "NIGHTJAR_GUARD_SERVICES": "myprobe",
         "NIGHTJAR_GUARD_DEBOUNCE": "0",
@@ -218,7 +221,7 @@ class TestApplyGates:
     def test_the_cooldown_expires(self, root):
         incident = self.open_incident(root)
         guard(root, "apply", "myprobe", incident)
-        (root / "ram" / "myprobe.last").write_text("1")          # ancient attempt
+        (root / "disk" / "myprobe.last").write_text("1")          # ancient attempt
         new_id = "1700000003." + boot_id() + ".myprobe"
         (root / "ram" / "myprobe.active").write_text(new_id)
         assert guard(root, "apply", "myprobe", new_id).stdout.strip() == "started"
@@ -234,7 +237,7 @@ class TestApplyGates:
         # A cooldown that forgets itself on reboot is no cooldown at all: the
         # guard would restart the service forever. Refuse instead.
         incident = self.open_incident(root)
-        (root / "ram" / "myprobe.last").write_text("1")
+        (root / "disk" / "myprobe.last").write_text("1")
         result = guard(root, "apply", "myprobe", incident,
                        NIGHTJAR_GUARD_DISK=str(root / "not-mounted"))
         assert result.stdout.strip() == "no_persistent_guard"
@@ -267,3 +270,51 @@ class TestOperatorOverrides:
         write_checks(root, CLEAR + "bad_other() { return 0; }\n")
         out = guard(root, "facts", NIGHTJAR_GUARD_ENV=str(env_file), NIGHTJAR_GUARD_SERVICES="").stdout
         assert "other fault" in out
+
+@pytest.mark.parametrize("disk_kind", ["empty", "unmounted", "tmpfs", "readonly", "root"])
+def test_unusable_storage_never_starts(root, disk_kind):
+    incident = TestApplyGates().open_incident(root)
+    extra = {}
+    if disk_kind == "empty":
+        extra["NIGHTJAR_GUARD_DISK"] = ""
+    else:
+        mount = "/" if disk_kind == "root" else str(root / "disk")
+        fs = "tmpfs" if disk_kind == "tmpfs" else "ext4"
+        opts = "ro" if disk_kind == "readonly" else "rw"
+        (root / "mounts").write_text("" if disk_kind == "unmounted" else
+                                   f"/dev/test {mount} {fs} {opts} 0 0\n")
+    assert guard(root, "apply", "myprobe", incident, **extra).stdout.strip() == "no_persistent_guard"
+    assert not (root / "calls.log").exists()
+
+
+def test_subdirectory_and_reboot_replay(root):
+    sub = root / "disk" / "nightjar"
+    sub.mkdir()
+    write_checks(root, check_file(ALWAYS_FAULTY))
+    stub_initd(root, "myprobe")
+    extra = {"NIGHTJAR_GUARD_DISK": str(sub)}
+    guard(root, "scan", **extra)
+    incident = guard(root, "active", **extra).stdout.strip()
+    assert guard(root, "apply", "myprobe", incident, **extra).stdout.strip() == "started"
+    shutil.rmtree(root / "ram")
+    assert guard(root, "apply", "myprobe", incident, **extra).stdout.strip() == "started"
+    guard(root, "scan", **extra)
+    new_id = "1700000002." + boot_id() + ".myprobe"
+    (root / "ram" / "myprobe.active").write_text(new_id)
+    assert guard(root, "apply", "myprobe", new_id, **extra).stdout.strip() == "cooldown"
+    assert (root / "calls.log").read_text().splitlines() == ["start"]
+
+
+@pytest.mark.parametrize("carrier,expected", [("0", "fault"), ("1", "clear"), ("missing", "fault")])
+def test_builtin_wan_carrier(root, carrier, expected):
+    # Intercept only the sysfs read, retaining the actual built-in predicate.
+    write_checks(root, """cat() {
+        case "$1" in
+            /sys/class/net/*/carrier) [ "$CARRIER" != missing ] || return 1; echo "$CARRIER";;
+            *) /bin/cat "$@";;
+        esac
+    }
+    """)
+    out = guard(root, "facts", NIGHTJAR_GUARD_SIGNALS="wan", NIGHTJAR_GUARD_SERVICES=" ",
+                CARRIER=carrier)
+    assert out.returncode == 0 and out.stdout.strip() == f"wan {expected}"

@@ -21,7 +21,7 @@ for f in nightjar-guard nightjar-link-watch; do
     $SSH "$ROUTER" "cat > /usr/bin/$f" < "$HERE/$f"
 done
 $SSH "$ROUTER" "mkdir -p /etc/nightjar && chmod 700 /etc/nightjar"
-if [ -f /etc/nightjar/checks.sh ]; then
+if $SSH "$ROUTER" "test -f /etc/nightjar/checks.sh"; then
     say "     keeping the operator's existing /etc/nightjar/checks.sh"
 else
     $SSH "$ROUTER" "cat > /etc/nightjar/checks.sh" < "$HERE/checks.example.sh"
@@ -31,13 +31,21 @@ $SSH "$ROUTER" "chmod 700 /usr/bin/nightjar-guard /usr/bin/nightjar-link-watch /
                      /etc/init.d/S99nightjar-link-watch"
 
 say "2/5  writing the guard environment"
+# Quote arbitrary operator values as literal shell strings (including apostrophes).
+assignment() {
+    printf "%s='" "$1"
+    printf '%s' "$2" | sed "s/'/'\\\\''/g"
+    printf "'\n"
+}
 {
-    echo "NIGHTJAR_GUARD_SERVICES=\"$SERVICES\""
-    echo "NIGHTJAR_GUARD_SIGNALS=\"wan lan dns internet $SERVICES\""
-    echo "NIGHTJAR_GUARD_DISK=\"${NIGHTJAR_GUARD_DISK:-}\""
-    echo "NIGHTJAR_WAN_IFACE=${NIGHTJAR_WAN_IFACE:-eth0}"
-    echo "NIGHTJAR_LAN_IFACES=${NIGHTJAR_LAN_IFACES:-eth1 eth2}"
-} | $SSH "$ROUTER" "cat > /etc/nightjar/env.sh && chmod 600 /etc/nightjar/env.sh"
+    assignment NIGHTJAR_GUARD_SERVICES "$SERVICES"
+    assignment NIGHTJAR_GUARD_SIGNALS "wan lan dns internet $SERVICES"
+    assignment NIGHTJAR_GUARD_DISK "${NIGHTJAR_GUARD_DISK:-}"
+    assignment NIGHTJAR_WAN_IFACE "${NIGHTJAR_WAN_IFACE:-eth0}"
+    assignment NIGHTJAR_LAN_IFACES "${NIGHTJAR_LAN_IFACES:-eth1 eth2}"
+    assignment NIGHTJAR_WATCH_IFACES "${NIGHTJAR_WAN_IFACE:-eth0} ${NIGHTJAR_LAN_IFACES:-eth1 eth2}"
+} | $SSH "$ROUTER" "umask 077; cat > /etc/nightjar/env.sh.new && sh -n /etc/nightjar/env.sh.new && mv /etc/nightjar/env.sh.new /etc/nightjar/env.sh"
+$SSH "$ROUTER" 'sh -ec ". /etc/nightjar/env.sh"'
 
 say "3/5  syntax check on the router (busybox ash, not your local dash)"
 $SSH "$ROUTER" 'for f in /usr/bin/nightjar-guard /usr/bin/nightjar-link-watch /etc/nightjar/checks.sh; do
@@ -61,6 +69,8 @@ $SSH "$ROUTER" 'test -s "${NIGHTJAR_WATCH_STATE:-/tmp/nightjar-link-watch.state}
 }
 
 say ""
-say "done. On the workstation, add the scan to the router crontab:"
-say "  $NIGHTJAR_ROUTER_CRON=\"*/5 * * * * /usr/bin/nightjar-guard scan >/dev/null 2>&1\""
-say "  ssh $ROUTER \"crontab -l 2>/dev/null | grep -v nightjar-guard; echo '\\$NIGHTJAR_ROUTER_CRON' | crontab -\""
+say "done. On the router, preserve existing jobs and install the scan with:"
+cat <<'CRON'
+  (crontab -l 2>/dev/null | grep -vF '/usr/bin/nightjar-guard scan';
+   printf '%s\n' '*/5 * * * * /usr/bin/nightjar-guard scan >/dev/null 2>&1') | crontab -
+CRON

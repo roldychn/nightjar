@@ -105,7 +105,9 @@ class TestInvestigatorIsolation:
         investigator = Investigator(config, completer=lambda prompt: good("physical", "no carrier", "cable"))
         answer = investigator.investigate({"incident": {}, "timeline": []})
         assert answer["owner"]["kind"] == "physical"
-        assert answer["read_tools"] == ["read_network_incident", "read_network_timeline"]
+        assert "read_tools" not in answer
+        assert answer["evidence_supplied"] == ["incident", "timeline"]
+        assert len(answer["evidence_sha256"]) == 64
 
     def test_backend_none_refuses_rather_than_inventing_an_answer(self, tmp_path):
         from dataclasses import replace

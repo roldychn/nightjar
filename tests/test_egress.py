@@ -52,7 +52,7 @@ class TestEgressHealing:
         class Fake(Egress):
             def _request(self, path, payload=None, timeout=8):
                 seen.append((path, payload))
-                return {"now": node}
+                return {"now": "node-self" if any(p for _, p in seen) else node}
 
         egress = Fake(config, secret_provider=lambda: "s",
                       speed=lambda url, t: readings.pop(0) if readings else 0.0,

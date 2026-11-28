@@ -98,11 +98,12 @@ class Egress:
                      "Content-Type": "application/json"},
             method="PUT" if payload else "GET")
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
+            body = response.read()
+            return json.loads(body) if body.strip() else {}
 
     def node(self, group: str) -> str:
         try:
-            return self._request("/proxies/" + urllib.parse.quote(group)).get("now", "")
+            return self._request("/proxies/" + urllib.parse.quote(group, safe="")).get("now", "")
         except Exception:
             return ""
 
@@ -136,10 +137,14 @@ class Egress:
                         f"(node {decision.from_node or 'unknown'})")
             return None
         try:
-            self._request("/proxies/" + urllib.parse.quote(cfg.group), {"name": decision.to_node})
+            self._request("/proxies/" + urllib.parse.quote(cfg.group, safe=""), {"name": decision.to_node})
         except Exception as exc:
             return f"ALERT: throughput {mbps:.0f} Mbps but the switch failed ({type(exc).__name__})"
         time.sleep(self.settle_seconds)                             # let the new path settle
+        selected = self.node(cfg.group)
+        if selected != decision.to_node:
+            return (f"ALERT: controller did not confirm fallback {decision.to_node} "
+                    f"(selected {selected or 'unknown'}); recovery is unverified")
         after = self.speed(cfg.throughput_url, 25)
         if after >= cfg.min_mbps:
             state["egress_stuck_since"] = None

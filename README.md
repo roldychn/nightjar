@@ -26,11 +26,11 @@ Everything in `linkwatch` and `router/nightjar-link-watch` follows from that:
 carrier, negotiated speed and error counters, sampled every few seconds, written
 only when they actually change.
 
-## Architecture: four processes, four capability levels
+## Architecture and capability levels
 
-Each layer can be deleted, rate-limited or audited on its own, and the layers
-that only look **cannot** act — that is a process boundary, not a code review
-promise.
+Each layer can be disabled, rate-limited or audited separately. The observer
+code only reads telemetry, but it runs as root: this is an application-level
+separation of responsibilities, not an OS sandbox.
 
 | Layer | Runs as | Can do | Can't do |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ promise.
 | `router/nightjar-guard` | root, on the router | start an allow-listed service, once, for an open incident | anything else — see the gates below |
 | `watch` (`linkwatch` + `webwatch`) | user, on the workstation | SSH read-only, `ping`, `curl`, `nmcli` | any mutation |
 | `repair` (the model) | user, on the workstation | choose from tools the loop offers | name a command, pick a service, reach the router directly |
-| `escalate` + `notify` | user, on the workstation | investigate with two read-only tools, message the owner | act |
+| `escalate` + `notify` | user, on the workstation | investigate supplied incident/timeline evidence, message the owner | act |
 
 The router side is POSIX `sh` for BusyBox ash. An 8 MB flash router has no
 bash, no Python and no excuses, so `guard` is `set -eu; umask 077` and the
@@ -127,13 +127,27 @@ Then, in order of increasing trust:
 */5 * * * * nightjar watch
 
 # 2. Put the observer on the router (root, writes TSV + /tmp state only)
-router/install.sh                          # copies guard + observer, verifies, keeps your checks.sh
+router/install.sh root@192.0.2.1 "dnsmasq"  # replace target/allow-list; keeps remote checks.sh
 
 # 3. Let the agent act, once you have read router/nightjar-guard
 */5 * * * * nightjar repair
 */5 * * * * nightjar escalate
 */5 * * * * nightjar notify                # prints JSON only when the owner is owed
 ```
+
+Before enabling repairs, create a private state directory on a mounted persistent
+filesystem and pass it to the installer, for example
+`NIGHTJAR_GUARD_DISK=/mnt/storage/nightjar router/install.sh root@192.0.2.1 "dnsmasq"`.
+The directory must already exist. Subdirectories of writable ext2/3/4, XFS,
+Btrfs, F2FS, UBIFS and JFFS2 mounts are accepted; `/`, tmpfs and a missing mount
+are refused. Without that store, observation continues but service actions do
+not. Reinstallation rewrites `env.sh` from the supplied values, so retain your
+settings in the invocation. The installer prints a scan-cron recipe; it does
+not change the router crontab automatically.
+
+Investigation evidence is attached inline. Receipts record `evidence_supplied`
+and a SHA-256 of the incident/timeline packet, not an invented tool-call log or
+proof that the model understood it.
 
 State lives in `~/.local/state/nightjar/` (samples, `link-state.json`, the
 incident ledger) and `~/.local/state/nightjar/repair/incidents.sqlite`
@@ -142,7 +156,7 @@ incident ledger) and `~/.local/state/nightjar/repair/incidents.sqlite`
 ## Tests
 
 ```bash
-pytest            # 175 tests, ~0.3 s, no network, no root, no router
+pytest            # shell + Python + loopback HTTP tests; no root/router/model needed
 ruff check src tests
 ```
 
@@ -160,6 +174,19 @@ they execute — not reimplemented in Python. Coverage worth naming:
 - `204`/`200` probes cannot mark a captive portal or a Cloudflare challenge as up;
 - a `403` from the control probe still counts as reachable egress, because a
   control path that answers has proven the thing the test needs.
+
+### Validation scope
+
+The release-boundary checks run the real installer against a disposable remote
+filesystem, the real guard under BusyBox ash, a loopback controller returning
+HTTP 204, and the real observer against local Linux sysfs. They cover remote
+check preservation, shell quoting, cron preservation, mount refusal, receipt
+replay after RAM-state loss, and controller readback. See
+[the review fix validation](docs/review-fixes.md).
+
+These checks do not establish end-to-end reliability on your router or GB10.
+Start with observation, review the allow-list and persistent mount, and verify
+an operator-controlled service before enabling unattended repair.
 
 ## Privacy
 

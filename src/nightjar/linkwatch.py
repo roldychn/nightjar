@@ -17,6 +17,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import re
+import shlex
 from collections.abc import Callable
 
 from .config import Config
@@ -145,8 +146,7 @@ def collect(config: Config, ssh_runner: Callable = ssh, command_runner: Callable
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         remote = pool.submit(ssh_runner, config.router,
                              SNAPSHOT_TEMPLATE.format(
-                                 watch_cmd=f"cat {config.guard.link_watch_state} 2>/dev/null "
-                                           f"| awk -F'\\t' '$1==\"LINK\"{{printf \"LINK\\t%s\\t%s\\t%s\\t%s\\n\",$2,$3,$4,$5}}'"),
+                                 watch_cmd=f"cat {shlex.quote(config.guard.link_watch_state)}"),
                              12)
         ping = pool.submit(command_runner,
                            ["ping", "-n", "-c", "3", "-i", "0.3", "-W", "1", "-w", "4", config.router.host], 6)

@@ -57,7 +57,7 @@ _missing_service() {
 }
 
 bad_wan() {
-    [ "$(cat /sys/class/net/${NIGHTJAR_WAN_IFACE:-eth0}/carrier 2>/dev/null || echo 0)" != 0 ]
+    [ "$(cat /sys/class/net/${NIGHTJAR_WAN_IFACE:-eth0}/carrier 2>/dev/null || echo 0)" != 1 ]
 }
 
 bad_lan() {
@@ -113,10 +113,27 @@ for k in $SIGNALS $SERVICES; do
 done
 LIST=${LIST# }
 
+# Require an existing directory on a writable persistent mount. A subdirectory
+# is valid; an absent mount falling back to / or a tmpfs is not.
+persistent_store_available() {
+    [ -n "$DISK" ] && [ -d "$DISK" ] || return 1
+    disk_path=$(cd "$DISK" && pwd -P) || return 1
+    awk -v path="$disk_path" '
+        ($2 == path || index(path, $2 "/") == 1 || $2 == "/") && length($2) > n {
+            n=length($2); mount=$2; fs=$3; opts=$4
+        }
+        END {
+            exit !(mount != "/" && mount != "" &&
+                   fs ~ /^(ext[234]|xfs|btrfs|f2fs|ubifs|jffs2)$/ &&
+                   ("," opts ",") ~ /,rw,/)
+        }' "${NIGHTJAR_GUARD_MOUNTS:-/proc/mounts}" || return 1
+    [ -w "$disk_path" ]
+}
+
 mkdir -p "$RAM/events"
 store="$RAM"
-if [ -n "$DISK" ] && grep -q " $DISK " /proc/mounts 2>/dev/null; then
-    store="$DISK"
+if persistent_store_available; then
+    store="$disk_path"
     mkdir -p "$store/events"
 fi
 boot=$(cat /proc/sys/kernel/random/boot_id)
@@ -206,9 +223,9 @@ case "${1:-}" in
             echo stale
             exit 0
         fi
-        # Gate 4: if a persistent store was configured but is not mounted, a
+        # Gate 4: without a usable persistent store, a
         # cooldown is fiction. Refuse rather than restart in a loop.
-        if [ -n "$DISK" ] && [ "$store" = "$RAM" ]; then
+        if [ "$store" = "$RAM" ] || ! persistent_store_available; then
             echo no_persistent_guard
             exit 0
         fi
@@ -229,6 +246,7 @@ case "${1:-}" in
         fi
         echo "$now" > "$store/$k.last"
         echo attempted > "$store/events/$id.done"
+        sync
         if "$INITD/$k" start >/dev/null 2>&1; then
             outcome=started
         else

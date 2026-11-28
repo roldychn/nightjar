@@ -15,6 +15,12 @@
 # has to be sampled continuously to catch it.
 set -u
 umask 077
+NIGHTJAR_GUARD_ENV=${NIGHTJAR_GUARD_ENV:-/etc/nightjar/env.sh}
+if [ -r "$NIGHTJAR_GUARD_ENV" ]; then
+    set -a
+    . "$NIGHTJAR_GUARD_ENV"
+    set +a
+fi
 
 IFACES=${NIGHTJAR_WATCH_IFACES:-"eth0 eth1 eth2"}
 INTERVAL=${NIGHTJAR_WATCH_INTERVAL:-5}
